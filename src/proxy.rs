@@ -41,6 +41,8 @@ pub struct Proxy {
     state: Arc<ProxyState>,
     authorizer: Option<Arc<Authorizer>>,
     datagram_options: DatagramOptions,
+    #[cfg(feature = "otlp")]
+    auth_metrics: Option<Arc<crate::auth_metrics::AuthMetrics>>,
 }
 
 struct ProxyState {
@@ -183,7 +185,16 @@ impl Proxy {
             }),
             authorizer: None,
             datagram_options: DatagramOptions::default(),
+            #[cfg(feature = "otlp")]
+            auth_metrics: None,
         })
+    }
+
+    /// Record authentication and grant metrics with a caller-supplied OpenTelemetry meter.
+    #[cfg(feature = "otlp")]
+    pub fn with_otel_meter(mut self, meter: &opentelemetry::metrics::Meter) -> Self {
+        self.auth_metrics = Some(Arc::new(crate::auth_metrics::AuthMetrics::new(meter)));
+        self
     }
 
     /// Set the QUIC send-buffer policy for replies to clients.
@@ -272,11 +283,21 @@ impl Proxy {
                     let state = self.state.clone();
                     let authorizer = self.authorizer.clone();
                     let datagram_options = self.datagram_options.clone();
+                    #[cfg(feature = "otlp")]
+                    let auth_metrics = self.auth_metrics.clone();
                     connections.spawn(async move {
                         let _permits = (permit, source_permit);
                         let result = async {
-                            let conn = timeout(Duration::from_secs(10), incoming).await??;
-                            serve_connection(conn, state, authorizer, datagram_options, source, local_only && source.is_loopback()).await
+                            let handshake = timeout(Duration::from_secs(10), incoming).await;
+                            #[cfg(feature = "otlp")]
+                            if let Some(metrics) = &auth_metrics {
+                                metrics.handshake(&handshake);
+                            }
+                            serve_connection(handshake??, state, authorizer, datagram_options, source,
+                                local_only && source.is_loopback(),
+                                #[cfg(feature = "otlp")]
+                                auth_metrics,
+                            ).await
                         }.await;
                         if result.is_err() {
                             tracing::debug!("HTTP/3 connection ended with an error");
@@ -302,9 +323,22 @@ struct ConnectionContext {
     routes: Routes,
     datagram_options: DatagramOptions,
     failed_resolutions: AtomicUsize,
+    #[cfg(feature = "otlp")]
+    auth_metrics: Option<Arc<crate::auth_metrics::AuthMetrics>>,
 }
 
 impl ConnectionContext {
+    fn grant_ended(&self, grant: Option<&TunnelGrant>) -> bool {
+        let Some(_reason) = grant.and_then(TunnelGrant::end_reason) else {
+            return false;
+        };
+        #[cfg(feature = "otlp")]
+        if let Some(metrics) = &self.auth_metrics {
+            metrics.grant_ended(_reason);
+        }
+        true
+    }
+
     fn audit(&self, stream: u64, status: StatusCode, reason: Option<&'static str>) {
         #[cfg(feature = "otlp")]
         tracing::Span::current().record("http.response.status_code", i64::from(status.as_u16()));
@@ -335,6 +369,7 @@ async fn serve_connection(
     datagram_options: DatagramOptions,
     source: IpAddr,
     local_only: bool,
+    #[cfg(feature = "otlp")] auth_metrics: Option<Arc<crate::auth_metrics::AuthMetrics>>,
 ) -> Result<()> {
     let peer_certificates: Arc<[CertificateDer<'static>]> = conn
         .peer_identity()
@@ -375,6 +410,8 @@ async fn serve_connection(
         routes,
         datagram_options,
         failed_resolutions: AtomicUsize::new(0),
+        #[cfg(feature = "otlp")]
+        auth_metrics,
     });
     context
         .state
@@ -490,7 +527,9 @@ async fn handle_request(
         let (mut parts, ()) = request.into_parts();
         mark_credentials_sensitive(&mut parts.headers);
         let authority = parts.uri.authority().expect("validated authority").clone();
-        timeout(state.limits.authorization_timeout, async {
+        #[cfg(feature = "otlp")]
+        let started = context.auth_metrics.as_ref().map(|_| Instant::now());
+        let decision = timeout(state.limits.authorization_timeout, async {
             authorizer(TunnelRequest {
                 target: target.clone(),
                 authority,
@@ -500,11 +539,39 @@ async fn handle_request(
             })
             .await
         })
-        .await
-        .unwrap_or(Authorization::Unavailable)
+        .await;
+        #[cfg(feature = "otlp")]
+        if let (Some(metrics), Some(started)) = (&context.auth_metrics, started) {
+            metrics.policy(&decision, started.elapsed());
+        }
+        match decision {
+            Ok(decision) => decision,
+            Err(_) => {
+                return reject(
+                    context,
+                    stream,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("policy_timeout"),
+                )
+                .await;
+            }
+        }
     } else if context.local_only || !context.peer_certificates.is_empty() {
+        #[cfg(feature = "otlp")]
+        if let Some(metrics) = &context.auth_metrics {
+            let source = if context.peer_certificates.is_empty() {
+                "loopback"
+            } else {
+                "mtls"
+            };
+            metrics.decision(source, "allow");
+        }
         Authorization::Allow
     } else {
+        #[cfg(feature = "otlp")]
+        if let Some(metrics) = &context.auth_metrics {
+            metrics.decision("identity", "identity_required");
+        }
         return reject(
             context,
             stream,
@@ -554,7 +621,7 @@ async fn handle_request(
         }
     };
     tokio::pin!(revoked);
-    if !active() {
+    if context.grant_ended(grant.as_ref()) {
         return reject(context, stream, StatusCode::FORBIDDEN, None).await;
     }
     let allowed = |address: &SocketAddr| {
@@ -603,7 +670,10 @@ async fn handle_request(
         });
         let resolved = tokio::select! {
             biased;
-            _ = &mut revoked => return reject(context, stream, StatusCode::FORBIDDEN, None).await,
+            _ = &mut revoked => {
+                context.grant_ended(grant.as_ref());
+                return reject(context, stream, StatusCode::FORBIDDEN, None).await;
+            }
             result = timeout(Duration::from_secs(5), lookup) => result,
         };
         match resolved {
@@ -638,7 +708,7 @@ async fn handle_request(
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     };
-    if !active() {
+    if context.grant_ended(grant.as_ref()) {
         return reject(context, stream, StatusCode::FORBIDDEN, None).await;
     }
     let Ok(socket) = UdpSocket::bind(bind).await else {
@@ -659,7 +729,7 @@ async fn handle_request(
         )
         .await;
     }
-    if !active() {
+    if context.grant_ended(grant.as_ref()) {
         return reject(context, stream, StatusCode::FORBIDDEN, None).await;
     }
     let id = stream.id().index();
@@ -674,13 +744,14 @@ async fn handle_request(
     tokio::select! {
         biased;
         _ = &mut revoked => {
+            context.grant_ended(grant.as_ref());
             context.audit(id, StatusCode::FORBIDDEN, Some("grant_inactive"));
             stream.stop_stream(Code::H3_REQUEST_CANCELLED);
             return Ok(());
         }
         result = stream.send_response(response) => result?,
     }
-    if !active() {
+    if context.grant_ended(grant.as_ref()) {
         context.audit(id, StatusCode::FORBIDDEN, Some("grant_inactive"));
         stream.stop_stream(Code::H3_REQUEST_CANCELLED);
         return Ok(());
@@ -752,7 +823,7 @@ async fn handle_request(
     };
     drop(recv);
     drop(socket);
-    if !active() {
+    if context.grant_ended(grant.as_ref()) {
         send.reset(Code::H3_REQUEST_CANCELLED);
         tracing::debug!(
             connection = context.audit_id,

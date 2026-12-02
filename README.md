@@ -145,9 +145,21 @@ In PowerShell, set `$env:OTEL_EXPORTER_OTLP_ENDPOINT` and `$env:OTEL_SERVICE_NAM
 
 For local development, [otelstore](https://github.com/3rg0n/otelstore) accepts OTLP/HTTP on port 4318 and exposes a query API on port 4319. After opening a tunnel, query `http://127.0.0.1:4319/v1/logs?event_name=masque.admission` or `http://127.0.0.1:4319/v1/metrics?name=masque.proxy.packets`.
 
-The proxy exports CONNECT-UDP lifetime spans, structured admission events, and three metrics. `masque.proxy.packets` counts traffic by forwarding stage, `masque.proxy.packet.drops` counts local drops by reason, and `masque.proxy.connections.active` reports the active HTTP/3 connection count. `OTEL_METRIC_EXPORT_INTERVAL` configures the metric export interval in milliseconds. The signal attributes omit packet payloads, raw credentials, and peer and destination addresses. Admission records retain their process-local subject reference.
+The proxy exports CONNECT-UDP lifetime spans, structured admission events and the following metrics.
 
-The default binary includes the `otlp` feature. To build a CLI without OpenTelemetry dependencies, use `cargo build --no-default-features --features cli`. For library-only builds, use `default-features = false`.
+| Metric | Values and labels |
+| --- | --- |
+| `masque.proxy.packets` | Packet count by forwarding stage. |
+| `masque.proxy.packet.drops` | Local drop count by reason. |
+| `masque.proxy.connections.active` | Active HTTP/3 connections. |
+| `masque.proxy.tls.handshakes` | Completed inbound QUIC TLS attempts by outcome, including `success`, `certificate_required`, `certificate_rejected`, and `timeout`. QUIC Retry and capacity refusals happen before the handshake and are excluded. |
+| `masque.proxy.authorization.decisions` | Decisions by source (`policy`, `mtls`, `loopback`, or `identity`) and outcome. A policy allow can still be denied by the destination allowlist. |
+| `masque.proxy.authorization.duration` | Histogram of time spent awaiting the authorization callback, in seconds, by outcome. Built-in decisions have no callback latency sample. |
+| `masque.proxy.grant.terminations` | Tunnel requests rejected or closed because their grant was revoked, expired, or lost its last issuer handle. A shared grant can affect multiple tunnels. |
+
+`OTEL_METRIC_EXPORT_INTERVAL` configures the metric export interval in milliseconds. Metrics use fixed labels. Exported signal attributes omit packet payloads, raw credentials, and peer and destination addresses. Admission records retain their process-local subject reference. Use a histogram-capable collector or backend to query authorization latency percentiles.
+
+The default binary includes the `otlp` feature. Embedded proxies can pass their own meter to `Proxy::with_otel_meter` with that feature enabled. To build a CLI without OpenTelemetry dependencies, use `cargo build --no-default-features --features cli`. For library-only builds without OpenTelemetry, use `default-features = false`.
 
 ## Standards and interoperability
 

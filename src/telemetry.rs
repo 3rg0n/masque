@@ -2,7 +2,11 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use masque::proxy::Proxy;
-use opentelemetry::{KeyValue, metrics::MeterProvider, trace::TracerProvider};
+use opentelemetry::{
+    KeyValue,
+    metrics::{Meter, MeterProvider},
+    trace::TracerProvider,
+};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::{
@@ -88,7 +92,7 @@ impl Telemetry {
     }
 
     pub(crate) fn observe(&self, proxy: Arc<Proxy>) {
-        let meter = self.metrics.meter("masque-proxy");
+        let meter = self.meter();
         let packets = proxy.clone();
         meter
             .u64_observable_counter("masque.proxy.packets")
@@ -131,6 +135,10 @@ impl Telemetry {
             .with_unit("{connection}")
             .with_callback(move |observer| observer.observe(proxy.active_connections() as u64, &[]))
             .build();
+    }
+
+    pub(crate) fn meter(&self) -> Meter {
+        self.metrics.meter("masque-proxy")
     }
 
     pub(crate) fn shutdown(self) {

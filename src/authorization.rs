@@ -61,6 +61,13 @@ pub struct GrantHandle {
     state: watch::Sender<Option<Instant>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrantEnd {
+    Revoked,
+    Expired,
+    IssuerDropped,
+}
+
 impl TunnelGrant {
     /// Create a grant and the handle its issuer retains to control it.
     pub fn new(expires_at: Instant) -> (Self, GrantHandle) {
@@ -70,11 +77,17 @@ impl TunnelGrant {
 
     /// Check whether the grant is currently active.
     pub fn is_active(&self) -> bool {
-        self.state.has_changed().is_ok()
-            && self
-                .state
-                .borrow()
-                .is_some_and(|expires| expires > Instant::now())
+        self.end_reason().is_none()
+    }
+
+    pub(crate) fn end_reason(&self) -> Option<GrantEnd> {
+        let issuer_dropped = self.state.has_changed().is_err();
+        match *self.state.borrow() {
+            None => Some(GrantEnd::Revoked),
+            Some(expires) if expires <= Instant::now() => Some(GrantEnd::Expired),
+            Some(_) if issuer_dropped => Some(GrantEnd::IssuerDropped),
+            Some(_) => None,
+        }
     }
 
     pub(crate) async fn inactive(mut self) {
@@ -119,3 +132,26 @@ impl GrantHandle {
 
 pub(crate) type Authorizer =
     dyn Fn(TunnelRequest) -> Pin<Box<dyn Future<Output = Authorization> + Send>> + Send + Sync;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn grant_termination_reasons_distinguish_revocation_expiry_and_issuer_drop() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (grant, handle) = TunnelGrant::new(deadline);
+        assert_eq!(grant.end_reason(), None);
+        handle.revoke();
+        drop(handle);
+        assert_eq!(grant.end_reason(), Some(GrantEnd::Revoked));
+
+        let (grant, _handle) = TunnelGrant::new(Instant::now());
+        assert_eq!(grant.end_reason(), Some(GrantEnd::Expired));
+
+        let (grant, handle) = TunnelGrant::new(deadline);
+        drop(handle);
+        assert_eq!(grant.end_reason(), Some(GrantEnd::IssuerDropped));
+    }
+}

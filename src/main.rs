@@ -185,6 +185,9 @@ async fn run(
     }
     #[cfg(feature = "otlp")]
     let proxy = {
+        if let Some(telemetry) = telemetry {
+            proxy = proxy.with_otel_meter(&telemetry.meter());
+        }
         let proxy = Arc::new(proxy);
         if let Some(telemetry) = telemetry {
             telemetry.observe(proxy.clone());
