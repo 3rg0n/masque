@@ -1,0 +1,41 @@
+[package]
+name = "masque"
+version = "0.1.0"
+edition = "2024"
+description = "HTTP/3 MASQUE CONNECT-UDP client and proxy"
+license = "MIT"
+repository = "https://github.com/3rg0n/masque"
+readme = "README.md"
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:tracing-subscriber", "tokio/signal"]
+
+[[bin]]
+name = "masque"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[example]]
+name = "echo_client"
+path = "examples/echo_client.rs"
+required-features = ["cli"]
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"], optional = true }
+h3 = { version = "0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-quinn = "0.0.10"
+http = "1"
+percent-encoding = "2"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+socket2 = "0.6"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["test-util"] }

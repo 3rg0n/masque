@@ -1,0 +1,156 @@
+use std::{
+    io::IsTerminal,
+    net::{SocketAddr, UdpSocket},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use masque::{
+    DatagramPacer, DatagramSendPolicy,
+    proxy::{Proxy, ProxyLimits},
+    server_config, server_config_with_client_ca, set_udp_receive_buffer,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+#[derive(Parser)]
+#[command(about = "MASQUE CONNECT-UDP proxy over HTTP/3")]
+struct Args {
+    /// Local UDP socket for QUIC.
+    #[arg(long, default_value = "127.0.0.1:4433")]
+    listen: SocketAddr,
+    /// PEM certificate chain, with the leaf certificate first.
+    #[arg(long)]
+    cert: PathBuf,
+    /// PEM private key.
+    #[arg(long)]
+    key: PathBuf,
+    /// PEM trust roots for requiring client certificates.
+    #[arg(long)]
+    client_ca: Option<PathBuf>,
+    /// Allow a non-loopback listener without proxy-level client authentication.
+    #[arg(long, conflicts_with = "client_ca")]
+    allow_unauthenticated: bool,
+    /// Allowed destination IP and UDP port. Repeat to allow multiple targets.
+    #[arg(long, required = true)]
+    allow: Vec<SocketAddr>,
+    /// Use reliable DATAGRAM capsules for all packets.
+    #[arg(long)]
+    capsules_only: bool,
+    /// Briefly buffer this many early datagrams per QUIC connection. Zero disables it.
+    #[arg(long, default_value_t = 0)]
+    early_datagrams: usize,
+    /// Milliseconds to wait for space in the QUIC send queue before dropping a reply.
+    #[arg(long)]
+    datagram_wait_ms: Option<u64>,
+    /// Requested receive-buffer size in bytes for the QUIC UDP socket.
+    #[arg(long)]
+    quic_recv_buffer_bytes: Option<usize>,
+    /// Per-connection Quinn DATAGRAM queue size in bytes, in each direction.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), conflicts_with = "capsules_only")]
+    quic_datagram_buffer_bytes: Option<u64>,
+    /// Maximum number of queued inbound datagrams per tunnel.
+    #[arg(long, default_value_t = 32)]
+    datagram_receive_queue: usize,
+    /// Shared outgoing HTTP Datagram byte rate across all connections.
+    #[arg(
+        long,
+        requires = "datagram_burst_bytes",
+        conflicts_with = "capsules_only"
+    )]
+    datagram_bytes_per_second: Option<u64>,
+    /// Shared outgoing HTTP Datagram burst allowance in bytes.
+    #[arg(long, requires = "datagram_bytes_per_second")]
+    datagram_burst_bytes: Option<usize>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_ansi(std::io::stdout().is_terminal())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let args = Args::parse();
+    ensure!(
+        args.listen.ip().is_loopback() || args.client_ca.is_some() || args.allow_unauthenticated,
+        "a non-loopback listener requires --client-ca or --allow-unauthenticated"
+    );
+    let certs = CertificateDer::pem_file_iter(&args.cert)
+        .with_context(|| format!("opening {}", args.cert.display()))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(&args.key)
+        .with_context(|| format!("reading private key from {}", args.key.display()))?;
+    let mut config = if let Some(path) = args.client_ca {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(&path)
+            .with_context(|| format!("opening {}", path.display()))?
+        {
+            roots.add(cert?)?;
+        }
+        server_config_with_client_ca(certs, key, roots)?
+    } else {
+        server_config(certs, key)?
+    };
+    if let Some(bytes) = args.quic_datagram_buffer_bytes {
+        let bytes = usize::try_from(bytes)?;
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .datagram_receive_buffer_size(Some(bytes))
+            .datagram_send_buffer_size(bytes);
+        config.transport_config(Arc::new(transport));
+    }
+    let endpoint = if let Some(requested) = args.quic_recv_buffer_bytes {
+        let socket = UdpSocket::bind(args.listen)?;
+        let actual = set_udp_receive_buffer(&socket, requested)?;
+        tracing::info!(requested, actual, "QUIC UDP receive buffer configured");
+        quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(config),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?
+    } else {
+        quinn::Endpoint::server(config, args.listen)?
+    };
+    let limits = ProxyLimits {
+        early_datagrams: args.early_datagrams,
+        ..ProxyLimits::default()
+    };
+    let policy = args
+        .datagram_wait_ms
+        .map_or(DatagramSendPolicy::default(), |ms| {
+            DatagramSendPolicy::Wait(Duration::from_millis(ms))
+        });
+    let mut proxy = Proxy::with_limits(args.allow, !args.capsules_only, limits)?
+        .with_datagram_receive_queue(args.datagram_receive_queue)?
+        .with_datagram_send_policy(policy);
+    if let (Some(rate), Some(burst)) = (args.datagram_bytes_per_second, args.datagram_burst_bytes) {
+        proxy = proxy.with_datagram_pacer(DatagramPacer::new(rate, burst)?);
+    }
+    tracing::info!(listen = %endpoint.local_addr()?, "CONNECT-UDP service listening");
+    tokio::select! {
+        result = proxy.serve(&endpoint) => result?,
+        result = shutdown_signal() => result?,
+    }
+    endpoint.close(quinn::VarInt::from_u32(0x100), b"proxy shutting down");
+    endpoint.wait_idle().await;
+    Ok(())
+}
+
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}

@@ -1,0 +1,163 @@
+{
+  "masque_go": "v0.6.0",
+  "published_rfc_changes": {
+    "9220": [],
+    "9221": [],
+    "9297": [],
+    "9298": [
+      {
+        "document": "rfc9484",
+        "relationship": "updates"
+      },
+      {
+        "document": "rfc9931",
+        "relationship": "updates"
+      }
+    ],
+    "9484": [],
+    "9931": []
+  },
+  "verified_errata": [
+    {
+      "document": "RFC9484",
+      "id": 8444
+    }
+  ],
+  "working_group": {
+    "draft-ietf-masque-connect-ethernet": {
+      "revision": "18",
+      "states": [
+        "/api/v1/doc/state/1/",
+        "/api/v1/doc/state/108/",
+        "/api/v1/doc/state/115/",
+        "/api/v1/doc/state/154/",
+        "/api/v1/doc/state/17/",
+        "/api/v1/doc/state/216/",
+        "/api/v1/doc/state/44/"
+      ],
+      "title": "Proxying Ethernet Frames in HTTP"
+    },
+    "draft-ietf-masque-connect-ip": {
+      "revision": "13",
+      "states": [
+        "/api/v1/doc/state/108/",
+        "/api/v1/doc/state/115/",
+        "/api/v1/doc/state/3/",
+        "/api/v1/doc/state/44/",
+        "/api/v1/doc/state/7/"
+      ],
+      "title": "Proxying IP in HTTP"
+    },
+    "draft-ietf-masque-connect-ip-dns": {
+      "revision": "07",
+      "states": [
+        "/api/v1/doc/state/1/",
+        "/api/v1/doc/state/150/",
+        "/api/v1/doc/state/38/"
+      ],
+      "title": "DNS and PREF64 Configuration for Proxying IP in HTTP"
+    },
+    "draft-ietf-masque-connect-udp": {
+      "revision": "15",
+      "states": [
+        "/api/v1/doc/state/108/",
+        "/api/v1/doc/state/112/",
+        "/api/v1/doc/state/154/",
+        "/api/v1/doc/state/3/",
+        "/api/v1/doc/state/44/",
+        "/api/v1/doc/state/7/"
+      ],
+      "title": "Proxying UDP in HTTP"
+    },
+    "draft-ietf-masque-connect-udp-ecn-dscp": {
+      "revision": "02",
+      "states": [
+        "/api/v1/doc/state/1/",
+        "/api/v1/doc/state/150/",
+        "/api/v1/doc/state/38/"
+      ],
+      "title": "ECN and DSCP support for HTTPS's Connect-UDP"
+    },
+    "draft-ietf-masque-connect-udp-listen": {
+      "revision": "16",
+      "states": [
+        "/api/v1/doc/state/1/",
+        "/api/v1/doc/state/108/",
+        "/api/v1/doc/state/115/",
+        "/api/v1/doc/state/154/",
+        "/api/v1/doc/state/17/",
+        "/api/v1/doc/state/216/",
+        "/api/v1/doc/state/44/"
+      ],
+      "title": "Proxying Bound UDP in HTTP"
+    },
+    "draft-ietf-masque-h3-datagram": {
+      "revision": "11",
+      "states": [
+        "/api/v1/doc/state/108/",
+        "/api/v1/doc/state/112/",
+        "/api/v1/doc/state/154/",
+        "/api/v1/doc/state/3/",
+        "/api/v1/doc/state/44/",
+        "/api/v1/doc/state/7/"
+      ],
+      "title": "HTTP Datagrams and the Capsule Protocol"
+    },
+    "draft-ietf-masque-http-datagram-compression": {
+      "revision": "02",
+      "states": [
+        "/api/v1/doc/state/1/",
+        "/api/v1/doc/state/150/",
+        "/api/v1/doc/state/38/"
+      ],
+      "title": "Extensions to Compress and Derive Fields in HTTP Datagrams"
+    },
+    "draft-ietf-masque-ip-proxy-reqs": {
+      "revision": "03",
+      "states": [
+        "/api/v1/doc/state/150/",
+        "/api/v1/doc/state/2/",
+        "/api/v1/doc/state/39/"
+      ],
+      "title": "Requirements for a MASQUE Protocol to Proxy IP Traffic"
+    },
+    "draft-ietf-masque-quic-proxy": {
+      "revision": "10",
+      "states": [
+        "/api/v1/doc/state/1/",
+        "/api/v1/doc/state/150/",
+        "/api/v1/doc/state/41/"
+      ],
+      "title": "QUIC-Aware Proxying Using HTTP"
+    },
+    "draft-schinazi-masque-proxy": {
+      "revision": "09",
+      "states": [
+        "/api/v1/doc/state/1/",
+        "/api/v1/doc/state/150/"
+      ],
+      "title": "The MASQUE Architecture"
+    },
+    "rfc9297": {
+      "revision": "",
+      "states": [
+        "/api/v1/doc/state/177/"
+      ],
+      "title": "HTTP Datagrams and the Capsule Protocol"
+    },
+    "rfc9298": {
+      "revision": "",
+      "states": [
+        "/api/v1/doc/state/177/"
+      ],
+      "title": "Proxying UDP in HTTP"
+    },
+    "rfc9484": {
+      "revision": "",
+      "states": [
+        "/api/v1/doc/state/177/"
+      ],
+      "title": "Proxying IP in HTTP"
+    }
+  }
+}

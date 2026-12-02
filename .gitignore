@@ -1,0 +1,17 @@
+/target/
+/dist/
+__pycache__/
+/.venv/
+/.vscode/
+/.idea/
+.DS_Store
+*.swp
+.env*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+credentials*
+*secret*

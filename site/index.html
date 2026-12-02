@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="MASQUE CONNECT-UDP over HTTP/3. An embeddable Rust client and a standalone proxy service.">
+  <title>MASQUE in Rust</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="shell topbar">
+    <a class="wordmark" href="./"><span aria-hidden="true">◈</span> MASQUE</a>
+    <nav aria-label="Main navigation">
+      <a href="#quickstart">Quickstart</a>
+      <a href="#performance">Performance</a>
+      <a href="https://github.com/3rg0n/masque">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="shell hero" aria-labelledby="title">
+      <div>
+        <p class="eyebrow"><a href="https://www.rfc-editor.org/rfc/rfc9298.html">RFC 9298</a> / CONNECT-UDP</p>
+        <h1 id="title">UDP tunnels<br> over <em>HTTP/3.</em></h1>
+        <p class="lede">A Rust client library and standalone MASQUE proxy. Embed tunnel handling in your application or run the proxy as a service.</p>
+        <div class="links">
+          <a class="primary" href="#quickstart">Run the proxy <span aria-hidden="true">↓</span></a>
+          <a class="secondary" href="https://github.com/3rg0n/masque#use-the-rust-client">Library usage <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+      <figure class="route">
+        <figcaption>CONNECT-UDP packet path</figcaption>
+        <ol>
+          <li><strong>Rust client</strong><span>Application datagrams</span></li>
+          <li><strong>MASQUE proxy</strong><span>HTTP/3 · QUIC DATAGRAM or capsules</span></li>
+          <li><strong>UDP destination</strong><span>Approved address and port</span></li>
+        </ol>
+      </figure>
+    </section>
+    <section class="shell features" aria-label="Features">
+      <article><h2>Multiplexed tunnels</h2><p>Open multiple UDP tunnels on one QUIC connection. Use HTTP Datagram capsules when the QUIC DATAGRAM extension is unavailable.</p></article>
+      <article><h2>Per-tunnel authorization</h2><p>Constrain UDP destinations with allowlists. Require mTLS or use an embedded authorization hook with revocable grants.</p></article>
+      <article><h2>Configurable queues</h2><p>Tune receive queues and optional shared pacing. Inspect local drop counters and Quinn transport statistics.</p></article>
+    </section>
+    <section class="shell section" id="quickstart" aria-labelledby="quickstart-title">
+      <div><h2 id="quickstart-title">Run the proxy</h2><p>From a clone of the repository, use a TLS certificate and private key in PEM format. The command listens on loopback and allows one UDP destination.</p><a class="secondary" href="https://github.com/3rg0n/masque#run-the-proxy">Read the setup guide ↗</a></div>
+      <pre tabindex="0"><code>cargo run --locked -- \
+  --listen 127.0.0.1:4433 \
+  --cert cert.pem --key key.pem \
+  --allow 127.0.0.1:9000</code></pre>
+    </section>
+    <section class="shell section" id="performance" aria-labelledby="performance-title">
+      <div><h2 id="performance-title">Loopback performance</h2><p>Each run delivered 2 million 256-byte echoes across 128 tunnels with zero observed local queue drops. The runs requested 512 KiB per QUIC socket and used no application pacing.</p><a class="secondary" href="https://github.com/3rg0n/masque#testing-and-performance">Reproduce the load test ↗</a></div>
+      <table>
+        <thead><tr><th scope="col">Environment</th><th scope="col">Echoes/s</th><th scope="col">p99 RTT</th></tr></thead>
+        <tbody><tr><th scope="row">Native Windows</th><td>126,194</td><td>13.05 ms</td></tr><tr><th scope="row">Linux in Podman</th><td>663,723</td><td>2.38 ms</td></tr></tbody>
+      </table>
+    </section>
+  </main>
+  <footer class="shell footer"><span>MASQUE in Rust</span><a href="https://github.com/3rg0n/masque/blob/main/LICENSE">MIT License</a></footer>
+</body>
+</html>
