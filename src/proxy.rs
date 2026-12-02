@@ -1,8 +1,9 @@
 //! HTTP/3 CONNECT-UDP proxy with an explicit destination allowlist.
 
 use std::{
-    collections::{HashMap, HashSet},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    collections::{HashMap, HashSet, hash_map::RandomState},
+    hash::BuildHasher,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -25,6 +26,7 @@ use tokio::{
 use crate::{
     Authorization, DatagramPacer, DatagramSendPolicy, PacketStats, Target, TunnelGrant,
     TunnelRequest,
+    admission::{AuditBudget, Quota},
     authorization::Authorizer,
     datagram::{DatagramOptions, PacketCounters},
     h3_guard,
@@ -46,10 +48,22 @@ struct ProxyState {
     datagrams: bool,
     limits: ProxyLimits,
     connections: Arc<Semaphore>,
+    source_connections: Arc<Quota<IpAddr>>,
     tunnels: Semaphore,
+    principal_tunnels: Arc<Quota<Principal>>,
     dns: Arc<Semaphore>,
+    principal_dns: Arc<Quota<Principal>>,
     counters: Arc<PacketCounters>,
     active_transports: Mutex<HashMap<usize, quinn::Connection>>,
+    next_connection: AtomicU64,
+    audit_subjects: RandomState,
+    audit_budget: AuditBudget,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Principal {
+    Certificate([u8; 32]),
+    Address(IpAddr),
 }
 
 /// Resource and time limits for one proxy instance.
@@ -57,12 +71,18 @@ struct ProxyState {
 pub struct ProxyLimits {
     /// Concurrent QUIC handshakes and established connections.
     pub connections: usize,
+    /// Concurrent handshakes and connections from one source IP.
+    pub connections_per_source: usize,
     /// Concurrent request tasks, including setup, on one QUIC connection.
     pub tunnels_per_connection: usize,
     /// Concurrent tunnel setup operations and open tunnels across all connections.
     pub tunnels: usize,
+    /// Concurrent tunnel setups and open tunnels per client certificate or source IP.
+    pub tunnels_per_principal: usize,
     /// Concurrent blocking DNS queries, including queries whose request timed out.
     pub dns_lookups: usize,
+    /// Concurrent DNS lookups per client certificate or source IP.
+    pub dns_lookups_per_principal: usize,
     /// Early QUIC packets retained per connection. Zero disables buffering.
     pub early_datagrams: usize,
     /// Early packet retention override. The default uses the measured QUIC RTT.
@@ -79,9 +99,12 @@ impl Default for ProxyLimits {
     fn default() -> Self {
         Self {
             connections: 128,
+            connections_per_source: 16,
             tunnels_per_connection: 32,
             tunnels: 256,
+            tunnels_per_principal: 128,
             dns_lookups: 32,
+            dns_lookups_per_principal: 4,
             early_datagrams: 0,
             early_datagram_window: None,
             authorization_timeout: Duration::from_secs(3),
@@ -123,9 +146,12 @@ impl Proxy {
         ensure!(
             [
                 limits.connections,
+                limits.connections_per_source,
                 limits.tunnels_per_connection,
                 limits.tunnels,
-                limits.dns_lookups
+                limits.tunnels_per_principal,
+                limits.dns_lookups,
+                limits.dns_lookups_per_principal,
             ]
             .into_iter()
             .all(|limit| (1..=Semaphore::MAX_PERMITS).contains(&limit))
@@ -143,10 +169,16 @@ impl Proxy {
                 allowed,
                 datagrams,
                 connections: Arc::new(Semaphore::new(limits.connections)),
+                source_connections: Arc::default(),
                 tunnels: Semaphore::new(limits.tunnels),
+                principal_tunnels: Arc::default(),
                 dns: Arc::new(Semaphore::new(limits.dns_lookups)),
+                principal_dns: Arc::default(),
                 counters: Arc::default(),
                 active_transports: Mutex::default(),
+                next_connection: AtomicU64::default(),
+                audit_subjects: RandomState::new(),
+                audit_budget: AuditBudget::default(),
                 limits,
             }),
             authorizer: None,
@@ -203,37 +235,46 @@ impl Proxy {
     }
 
     /// Serve incoming HTTP/3 connections on a configured Quinn server endpoint.
+    /// Non-loopback listeners require a client certificate verified by the
+    /// endpoint's TLS configuration or an explicit tunnel authorizer.
+    /// Use `server_config_with_client_ca` to configure certificate verification.
     pub async fn serve(&self, endpoint: &quinn::Endpoint) -> Result<()> {
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
                 Some(result) = connections.join_next(), if !connections.is_empty() => {
                     if let Err(err) = result {
-                        tracing::warn!(%err, "proxy connection task failed");
+                        tracing::warn!(panic = err.is_panic(), "proxy connection task failed");
                     }
                 }
                 incoming = endpoint.accept() => {
                     let Some(incoming) = incoming else { break };
-                    let Ok(permit) = self.state.connections.clone().try_acquire_owned() else {
-                        incoming.refuse();
-                        continue;
-                    };
                     if !incoming.remote_address_validated() {
                         // Validate the source before allocating connection state or doing TLS work.
                         let _ = incoming.retry();
                         continue;
                     }
+                    let Ok(permit) = self.state.connections.clone().try_acquire_owned() else {
+                        incoming.refuse();
+                        continue;
+                    };
+                    let source = incoming.remote_address().ip().to_canonical();
+                    let Some(source_permit) = self.state.source_connections.acquire(source, self.state.limits.connections_per_source) else {
+                        incoming.refuse();
+                        continue;
+                    };
+                    let local_only = endpoint.local_addr()?.ip().to_canonical().is_loopback();
                     let state = self.state.clone();
                     let authorizer = self.authorizer.clone();
                     let datagram_options = self.datagram_options.clone();
                     connections.spawn(async move {
-                        let _permit = permit;
+                        let _permits = (permit, source_permit);
                         let result = async {
                             let conn = timeout(Duration::from_secs(10), incoming).await??;
-                            serve_connection(conn, state, authorizer, datagram_options).await
+                            serve_connection(conn, state, authorizer, datagram_options, source, local_only && source.is_loopback()).await
                         }.await;
-                        if let Err(err) = result {
-                            tracing::debug!(%err, "HTTP/3 connection closed");
+                        if result.is_err() {
+                            tracing::debug!("HTTP/3 connection ended with an error");
                         }
                     });
                 }
@@ -249,10 +290,24 @@ struct ConnectionContext {
     state: Arc<ProxyState>,
     authorizer: Option<Arc<Authorizer>>,
     peer_certificates: Arc<[CertificateDer<'static>]>,
+    principal: Principal,
+    audit_id: u64,
+    local_only: bool,
     datagrams: bool,
     routes: Routes,
     datagram_options: DatagramOptions,
     failed_resolutions: AtomicUsize,
+}
+
+impl ConnectionContext {
+    fn audit(&self, stream: u64, status: StatusCode, reason: Option<&'static str>) {
+        if let Some(suppressed) = self.state.audit_budget.record(std::time::Instant::now()) {
+            tracing::info!(target: "masque::admission", connection = self.audit_id, stream,
+                subject = self.state.audit_subjects.hash_one(self.principal),
+                status = status.as_u16(), reason = reason.unwrap_or("response"), suppressed,
+                "CONNECT-UDP admission");
+        }
+    }
 }
 
 impl Drop for ConnectionContext {
@@ -270,7 +325,25 @@ async fn serve_connection(
     state: Arc<ProxyState>,
     authorizer: Option<Arc<Authorizer>>,
     datagram_options: DatagramOptions,
+    source: IpAddr,
+    local_only: bool,
 ) -> Result<()> {
+    let peer_certificates: Arc<[CertificateDer<'static>]> = conn
+        .peer_identity()
+        .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
+        .map_or_else(|| Arc::from([]), |chain| Arc::from(*chain));
+    let principal = peer_certificates.first().map_or_else(
+        || Principal::Address(source),
+        |certificate| {
+            Principal::Certificate(
+                ring::digest::digest(&ring::digest::SHA256, certificate.as_ref())
+                    .as_ref()
+                    .try_into()
+                    .expect("SHA-256 digest length"),
+            )
+        },
+    );
+    let audit_id = state.next_connection.fetch_add(1, Ordering::Relaxed);
     let datagrams = state.datagrams && conn.max_datagram_size().is_some();
     let mut h3 = timeout(
         Duration::from_secs(10),
@@ -281,16 +354,15 @@ async fn serve_connection(
             .build(h3_guard::Connection::new(conn.clone())),
     )
     .await??;
-    let peer_certificates: Arc<[CertificateDer<'static>]> = conn
-        .peer_identity()
-        .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
-        .map_or_else(|| Arc::from([]), |chain| Arc::from(*chain));
     let routes = Routes::with_counters(state.limits.early_datagrams, state.counters.clone());
     let context = Arc::new(ConnectionContext {
         conn,
         state,
         authorizer,
         peer_certificates,
+        principal,
+        audit_id,
+        local_only,
         datagrams,
         routes,
         datagram_options,
@@ -324,15 +396,15 @@ async fn serve_connection(
             _ = &mut datagram_dispatch => return Ok(()),
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Err(err) = result {
-                    tracing::warn!(%err, "proxy tunnel task failed");
+                    tracing::warn!(panic = err.is_panic(), "proxy tunnel task failed");
                 }
             }
             request = h3.accept(), if tasks.len() < context.state.limits.tunnels_per_connection => {
                 let Some(request) = request? else { return Ok(()) };
                 let context = context.clone();
                 tasks.spawn(async move {
-                    if let Err(err) = handle_request(request, &context).await {
-                        tracing::debug!(%err, "CONNECT-UDP request ended");
+                    if handle_request(request, &context).await.is_err() {
+                        tracing::debug!(connection = context.audit_id, "CONNECT-UDP request ended with an error");
                     }
                 });
             }
@@ -367,7 +439,7 @@ async fn handle_request(
     if request.method() != Method::CONNECT
         || request.extensions().get::<Protocol>() != Some(&Protocol::CONNECT_UDP)
     {
-        return reject(stream, StatusCode::METHOD_NOT_ALLOWED, None).await;
+        return reject(context, stream, StatusCode::METHOD_NOT_ALLOWED, None).await;
     }
     if request.uri().scheme_str() != Some("https")
         || !request
@@ -377,16 +449,33 @@ async fn handle_request(
         || request.uri().query().is_some()
         || has_content_headers(request.headers())
     {
+        context.audit(
+            stream.id().index(),
+            StatusCode::BAD_REQUEST,
+            Some("invalid_request"),
+        );
         stream.stop_sending(Code::H3_MESSAGE_ERROR);
         stream.stop_stream(Code::H3_MESSAGE_ERROR);
         return Ok(());
     }
     let Ok(target) = Target::from_path(request.uri().path()) else {
-        return reject(stream, StatusCode::BAD_REQUEST, None).await;
+        return reject(context, stream, StatusCode::BAD_REQUEST, None).await;
     };
 
     let Ok(_permit) = state.tunnels.try_acquire() else {
-        return reject(stream, StatusCode::SERVICE_UNAVAILABLE, None).await;
+        return reject(context, stream, StatusCode::SERVICE_UNAVAILABLE, None).await;
+    };
+    let Some(_principal_permit) = state
+        .principal_tunnels
+        .acquire(context.principal, state.limits.tunnels_per_principal)
+    else {
+        return reject(
+            context,
+            stream,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("principal_capacity"),
+        )
+        .await;
     };
     let decision = if let Some(authorizer) = &context.authorizer {
         let (mut parts, ()) = request.into_parts();
@@ -404,8 +493,16 @@ async fn handle_request(
         })
         .await
         .unwrap_or(Authorization::Unavailable)
-    } else {
+    } else if context.local_only || !context.peer_certificates.is_empty() {
         Authorization::Allow
+    } else {
+        return reject(
+            context,
+            stream,
+            StatusCode::FORBIDDEN,
+            Some("client_identity_required"),
+        )
+        .await;
     };
     let (allowed_for_request, grant) = match decision {
         Authorization::Allow => (None, None),
@@ -413,6 +510,7 @@ async fn handle_request(
         Authorization::Granted { grant, allowed } => (allowed, Some(grant)),
         Authorization::Challenge(challenge) => {
             return respond_rejected(
+                context,
                 stream,
                 StatusCode::PROXY_AUTHENTICATION_REQUIRED,
                 None,
@@ -420,9 +518,23 @@ async fn handle_request(
             )
             .await;
         }
-        Authorization::Deny => return reject(stream, StatusCode::FORBIDDEN, None).await,
+        Authorization::Deny => {
+            return reject(
+                context,
+                stream,
+                StatusCode::FORBIDDEN,
+                Some("policy_denied"),
+            )
+            .await;
+        }
         Authorization::Unavailable => {
-            return reject(stream, StatusCode::SERVICE_UNAVAILABLE, None).await;
+            return reject(
+                context,
+                stream,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("policy_unavailable"),
+            )
+            .await;
         }
     };
     let active = || grant.as_ref().is_none_or(TunnelGrant::is_active);
@@ -434,7 +546,7 @@ async fn handle_request(
     };
     tokio::pin!(revoked);
     if !active() {
-        return reject(stream, StatusCode::FORBIDDEN, None).await;
+        return reject(context, stream, StatusCode::FORBIDDEN, None).await;
     }
     let allowed = |address: &SocketAddr| {
         state.allowed.contains(address)
@@ -448,6 +560,7 @@ async fn handle_request(
         .any(|address| address.port() == target.port() && allowed(address))
     {
         return reject(
+            context,
             stream,
             StatusCode::FORBIDDEN,
             Some("destination_ip_prohibited"),
@@ -458,33 +571,54 @@ async fn handle_request(
         vec![SocketAddr::new(ip, target.port())]
     } else {
         let Ok(permit) = state.dns.clone().try_acquire_owned() else {
-            return reject(stream, StatusCode::SERVICE_UNAVAILABLE, None).await;
+            return reject(context, stream, StatusCode::SERVICE_UNAVAILABLE, None).await;
+        };
+        let Some(principal_permit) = state
+            .principal_dns
+            .acquire(context.principal, state.limits.dns_lookups_per_principal)
+        else {
+            return reject(
+                context,
+                stream,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("principal_dns_capacity"),
+            )
+            .await;
         };
         // The permit stays with the blocking resolver even after an HTTP timeout.
         let lookup = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permits = (permit, principal_permit);
             (target.host(), target.port())
                 .to_socket_addrs()
                 .map(|addresses| addresses.collect())
         });
         let resolved = tokio::select! {
             biased;
-            _ = &mut revoked => return reject(stream, StatusCode::FORBIDDEN, None).await,
+            _ = &mut revoked => return reject(context, stream, StatusCode::FORBIDDEN, None).await,
             result = timeout(Duration::from_secs(5), lookup) => result,
         };
         match resolved {
             Ok(Ok(Ok(addresses))) => addresses,
             Ok(Ok(Err(_))) => {
-                return reject(stream, StatusCode::BAD_GATEWAY, Some("dns_error")).await;
+                return reject(context, stream, StatusCode::BAD_GATEWAY, Some("dns_error")).await;
             }
-            Ok(Err(_)) => return reject(stream, StatusCode::SERVICE_UNAVAILABLE, None).await,
+            Ok(Err(_)) => {
+                return reject(context, stream, StatusCode::SERVICE_UNAVAILABLE, None).await;
+            }
             Err(_) => {
-                return reject(stream, StatusCode::GATEWAY_TIMEOUT, Some("dns_timeout")).await;
+                return reject(
+                    context,
+                    stream,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Some("dns_timeout"),
+                )
+                .await;
             }
         }
     };
     let Some(address) = addresses.into_iter().find(allowed) else {
         return reject(
+            context,
             stream,
             StatusCode::FORBIDDEN,
             Some("destination_ip_prohibited"),
@@ -496,10 +630,11 @@ async fn handle_request(
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     };
     if !active() {
-        return reject(stream, StatusCode::FORBIDDEN, None).await;
+        return reject(context, stream, StatusCode::FORBIDDEN, None).await;
     }
     let Ok(socket) = UdpSocket::bind(bind).await else {
         return reject(
+            context,
             stream,
             StatusCode::SERVICE_UNAVAILABLE,
             Some("proxy_internal_error"),
@@ -508,6 +643,7 @@ async fn handle_request(
     };
     if socket.connect(address).await.is_err() {
         return reject(
+            context,
             stream,
             StatusCode::BAD_GATEWAY,
             Some("destination_ip_unroutable"),
@@ -515,7 +651,7 @@ async fn handle_request(
         .await;
     }
     if !active() {
-        return reject(stream, StatusCode::FORBIDDEN, None).await;
+        return reject(context, stream, StatusCode::FORBIDDEN, None).await;
     }
     let id = stream.id().index();
     let route = context.datagrams.then(|| {
@@ -529,16 +665,18 @@ async fn handle_request(
     tokio::select! {
         biased;
         _ = &mut revoked => {
+            context.audit(id, StatusCode::FORBIDDEN, Some("grant_inactive"));
             stream.stop_stream(Code::H3_REQUEST_CANCELLED);
             return Ok(());
         }
         result = stream.send_response(response) => result?,
     }
     if !active() {
+        context.audit(id, StatusCode::FORBIDDEN, Some("grant_inactive"));
         stream.stop_stream(Code::H3_REQUEST_CANCELLED);
         return Ok(());
     }
-    tracing::debug!(connection = context.conn.stable_id(), stream = id, %address, "CONNECT-UDP tunnel opened");
+    context.audit(id, StatusCode::OK, Some("admitted"));
     let (send, recv) = stream.split();
     let mut send = Sender::new(
         send,
@@ -608,7 +746,7 @@ async fn handle_request(
     if !active() {
         send.reset(Code::H3_REQUEST_CANCELLED);
         tracing::debug!(
-            connection = context.conn.stable_id(),
+            connection = context.audit_id,
             stream = id,
             "CONNECT-UDP grant ended"
         );
@@ -624,16 +762,23 @@ async fn handle_request(
     }
 }
 
-async fn reject(stream: RequestStream, status: StatusCode, error: Option<&str>) -> Result<()> {
-    respond_rejected(stream, status, error, None).await
+async fn reject(
+    context: &ConnectionContext,
+    stream: RequestStream,
+    status: StatusCode,
+    error: Option<&'static str>,
+) -> Result<()> {
+    respond_rejected(context, stream, status, error, None).await
 }
 
 async fn respond_rejected(
+    context: &ConnectionContext,
     mut stream: RequestStream,
     status: StatusCode,
-    error: Option<&str>,
+    error: Option<&'static str>,
     challenge: Option<HeaderValue>,
 ) -> Result<()> {
+    context.audit(stream.id().index(), status, error);
     let mut response = Response::builder().status(status);
     if let Some(error) = error {
         response = response.header("proxy-status", format!("masque; error={error}"));

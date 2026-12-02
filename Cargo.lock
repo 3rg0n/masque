@@ -487,7 +487,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
-name = "masque"
+name = "masque-connect-udp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -499,6 +499,7 @@ dependencies = [
  "percent-encoding",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
  "socket2",
  "tokio",

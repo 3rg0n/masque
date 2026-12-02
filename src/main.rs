@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use masque::{
-    DatagramPacer, DatagramSendPolicy,
+    Authorization, DatagramPacer, DatagramSendPolicy,
     proxy::{Proxy, ProxyLimits},
     server_config, server_config_with_client_ca, set_udp_receive_buffer,
 };
@@ -42,6 +42,15 @@ struct Args {
     /// Briefly buffer this many early datagrams per QUIC connection. Zero disables it.
     #[arg(long, default_value_t = 0)]
     early_datagrams: usize,
+    /// Concurrent QUIC connections per source IP.
+    #[arg(long)]
+    connections_per_source: Option<usize>,
+    /// Concurrent tunnels per client certificate or source IP.
+    #[arg(long)]
+    tunnels_per_principal: Option<usize>,
+    /// Concurrent DNS lookups per client certificate or source IP.
+    #[arg(long)]
+    dns_lookups_per_principal: Option<usize>,
     /// Milliseconds to wait for space in the QUIC send queue before dropping a reply.
     #[arg(long)]
     datagram_wait_ms: Option<u64>,
@@ -116,9 +125,19 @@ async fn main() -> Result<()> {
     } else {
         quinn::Endpoint::server(config, args.listen)?
     };
+    let defaults = ProxyLimits::default();
     let limits = ProxyLimits {
         early_datagrams: args.early_datagrams,
-        ..ProxyLimits::default()
+        connections_per_source: args
+            .connections_per_source
+            .unwrap_or(defaults.connections_per_source),
+        tunnels_per_principal: args
+            .tunnels_per_principal
+            .unwrap_or(defaults.tunnels_per_principal),
+        dns_lookups_per_principal: args
+            .dns_lookups_per_principal
+            .unwrap_or(defaults.dns_lookups_per_principal),
+        ..defaults
     };
     let policy = args
         .datagram_wait_ms
@@ -128,6 +147,9 @@ async fn main() -> Result<()> {
     let mut proxy = Proxy::with_limits(args.allow, !args.capsules_only, limits)?
         .with_datagram_receive_queue(args.datagram_receive_queue)?
         .with_datagram_send_policy(policy);
+    if args.allow_unauthenticated {
+        proxy = proxy.with_authorizer(|_| async { Authorization::Allow });
+    }
     if let (Some(rate), Some(burst)) = (args.datagram_bytes_per_second, args.datagram_burst_bytes) {
         proxy = proxy.with_datagram_pacer(DatagramPacer::new(rate, burst)?);
     }

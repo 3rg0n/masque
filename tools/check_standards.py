@@ -6,7 +6,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 DATATRACKER = "https://datatracker.ietf.org"
 DOC_API = DATATRACKER + "/api/v1/doc/"
@@ -14,21 +14,50 @@ RFC_EDITOR = "https://www.rfc-editor.org/errata.json"
 GO_RELEASE = "https://proxy.golang.org/github.com/quic-go/masque-go/@latest"
 TRACKED_RFCS = ("9220", "9221", "9297", "9298", "9484", "9931")
 SNAPSHOT = Path(__file__).resolve().parents[1] / "standards.json"
+ORIGINS = {urlsplit(url).hostname for url in (DATATRACKER, RFC_EDITOR, GO_RELEASE)}
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+MAX_PAGES = 32
+
+
+def checked_origin(url):
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or parts.hostname not in ORIGINS
+            or parts.port not in (None, 443) or parts.username is not None
+            or parts.password is not None or parts.fragment):
+        raise ValueError("unexpected standards endpoint origin")
+    return parts.hostname
+
+
+class SameOriginRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if checked_origin(req.full_url) != checked_origin(newurl):
+            raise ValueError("cross-origin standards redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def fetch(url):
+    checked_origin(url)
     request = Request(url, headers={"User-Agent": "masque-standards-check"})
-    with urlopen(request, timeout=30) as response:
-        return json.load(response)
+    with build_opener(SameOriginRedirect()).open(request, timeout=30) as response:
+        body = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise ValueError("standards response exceeds size limit")
+        return json.loads(body)
 
 
 def records(resource):
     url = DOC_API + resource
+    visited = set()
     while url:
+        if len(visited) >= MAX_PAGES or url in visited:
+            raise ValueError("standards pagination exceeded its page budget or repeated a URL")
+        if checked_origin(url) != checked_origin(DATATRACKER):
+            raise ValueError("unexpected standards pagination origin")
+        visited.add(url)
         page = fetch(url)
         yield from page["objects"]
         next_page = page["meta"]["next"]
-        url = urljoin(DATATRACKER, next_page) if next_page else None
+        url = urljoin(url, next_page) if next_page else None
 
 
 def doc_summary(doc):

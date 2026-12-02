@@ -31,6 +31,13 @@ fn endpoints() -> Result<(quinn::Endpoint, quinn::Endpoint)> {
 fn endpoints_with_receive_buffer(
     requested: Option<usize>,
 ) -> Result<(quinn::Endpoint, quinn::Endpoint)> {
+    endpoints_bound_to(LOOPBACK, requested)
+}
+
+fn endpoints_bound_to(
+    bind: &str,
+    requested: Option<usize>,
+) -> Result<(quinn::Endpoint, quinn::Endpoint)> {
     let CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
@@ -51,7 +58,7 @@ fn endpoints_with_receive_buffer(
     let server = if requested.is_some() {
         buffered_endpoint(Some(server_config))?
     } else {
-        quinn::Endpoint::server(server_config, LOOPBACK.parse()?)?
+        quinn::Endpoint::server(server_config, bind.parse()?)?
     };
     let mut roots = RootCertStore::empty();
     roots.add(cert.der().clone())?;
@@ -62,6 +69,87 @@ fn endpoints_with_receive_buffer(
     };
     client.set_default_client_config(client_config(roots)?);
     Ok((server, client))
+}
+
+#[tokio::test]
+async fn wildcard_listener_requires_client_identity_or_explicit_policy() -> Result<()> {
+    let (address, echo) = echo_endpoint().await?;
+    for explicit_policy in [false, true] {
+        let (server, endpoint) = endpoints_bound_to("0.0.0.0:0", None)?;
+        let server_addr = SocketAddr::from(([127, 0, 0, 1], server.local_addr()?.port()));
+        let mut proxy = Proxy::new([address], false)?;
+        if explicit_policy {
+            proxy = proxy.with_authorizer(|_| async { Authorization::Allow });
+        }
+        let server = tokio::spawn(async move { proxy.serve(&server).await });
+        let client = Client::connect(&endpoint, server_addr, "localhost".parse()?, false).await?;
+        let target = Target::new("127.0.0.1", address.port())?;
+        let result = client.open_tunnel(&target).await;
+        if explicit_policy {
+            let mut tunnel = result?;
+            tunnel.send(b"explicit policy").await?;
+            expect_packet(&mut tunnel, b"explicit policy").await?;
+        } else {
+            rejection(
+                &result.err().expect("identity required"),
+                StatusCode::FORBIDDEN,
+            );
+        }
+        server.abort();
+    }
+    echo.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_and_tunnel_quotas_apply_across_connections_and_release() -> Result<()> {
+    let (server, endpoint) = endpoints()?;
+    let (address, echo) = echo_endpoint().await?;
+    let proxy = std::sync::Arc::new(Proxy::with_limits(
+        [address],
+        false,
+        ProxyLimits {
+            connections_per_source: 2,
+            tunnels_per_principal: 1,
+            ..ProxyLimits::default()
+        },
+    )?);
+    let server_addr = server.local_addr()?;
+    let running = proxy.clone();
+    let server = tokio::spawn(async move { running.serve(&server).await });
+    let connect = || Client::connect(&endpoint, server_addr, "localhost".parse().unwrap(), false);
+    let first = connect().await?;
+    let second = connect().await?;
+    let target = Target::new("127.0.0.1", address.port())?;
+    let tunnel = first.open_tunnel(&target).await?;
+    let refused = second
+        .open_tunnel(&target)
+        .await
+        .err()
+        .expect("principal quota");
+    rejection(&refused, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(timeout(RECEIVE_TIMEOUT, connect()).await?.is_err());
+
+    tunnel.close().await?;
+    first.close();
+    let (replacement, mut tunnel) = timeout(RECEIVE_TIMEOUT, async {
+        loop {
+            if let Ok(replacement) = connect().await
+                && let Ok(tunnel) = replacement.open_tunnel(&target).await
+            {
+                break (replacement, tunnel);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    tunnel.send(b"released").await?;
+    expect_packet(&mut tunnel, b"released").await?;
+    replacement.close();
+    second.close();
+    server.abort();
+    echo.abort();
+    Ok(())
 }
 
 async fn echo_endpoint() -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {

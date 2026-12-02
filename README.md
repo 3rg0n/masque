@@ -8,13 +8,16 @@ Rust client library and standalone proxy service for [RFC 9298 CONNECT-UDP](http
 - Embed the client or proxy and apply custom authorization per tunnel, including revocable grants.
 - Set receive and send queue limits, apply shared pacing, and inspect packet and transport counters.
 
-Build from the repository with `cargo build --locked --release`. Stable Rust is required.
+The Cargo package is `masque-connect-udp`. It provides the Rust library `masque` and the `masque` binary. Stable Rust is required. To build from a checkout, run `cargo build --locked --release`.
 
 ## Run the proxy
 
 ```sh
-cargo run --locked -- --listen 127.0.0.1:4433 --cert cert.pem --key key.pem --allow 127.0.0.1:9000
+cargo install masque-connect-udp --locked
+masque --listen 127.0.0.1:4433 --cert cert.pem --key key.pem --allow 127.0.0.1:9000
 ```
+
+From a source checkout, use `cargo run --locked --` in place of `masque`.
 
 The service listens on UDP. Pass a PEM certificate chain and private key. Repeat `--allow` to permit more destination IP and port pairs. The proxy resolves DNS names and connects to an approved IP and port. The service defaults to loopback. For a non-loopback listener, use `--client-ca clients-ca.pem` to require client certificates. `--allow-unauthenticated` explicitly permits access without client certificates for deployments that enforce access separately.
 
@@ -35,6 +38,11 @@ Set `--early-datagrams 64` to briefly retain up to 64 packets per QUIC connectio
 ## Use the Rust client
 
 For library-only builds, set `default-features = false` in the Cargo dependency declaration to omit the CLI dependencies.
+
+```toml
+[dependencies]
+masque = { package = "masque-connect-udp", version = "0.1", default-features = false }
+```
 
 Build a Quinn endpoint with a trust store for the proxy certificate. The authority supplies the TLS server name and HTTP authority, and the socket address selects the QUIC peer.
 
@@ -106,6 +114,12 @@ The policy service retains the `GrantHandle`. Call `revoke()` to close the tunne
 
 Use `Proxy::with_limits` to tune concurrent connections, tunnels, DNS lookups, and setup and session deadlines. The default authorization deadline is 3 seconds, inactivity timeout is 2 minutes, and maximum tunnel lifetime is 1 hour. The tunnel lifetime limit still applies to renewed grants. The standalone CLI accepts TLS client credentials but has no built-in policy service or revocation event receiver. See the [threat model and code review](SECURITY.md).
 
+On non-loopback endpoints, `Proxy::serve` requires a verified client certificate or an explicit authorizer before it permits a tunnel. Configure mTLS with `server_config_with_client_ca`. With an authorizer, the application owns credential verification and the allow decision.
+
+The default quotas are 16 connections per source IP, 128 tunnels per principal, and four concurrent DNS lookups per principal. The principal is the authenticated leaf certificate or, for clients without a certificate, their source IP. They also count toward the proxy-wide limits. Adjust the per-principal limits with `ProxyLimits` or `--connections-per-source`, `--tunnels-per-principal`, and `--dns-lookups-per-principal` on the service.
+
+The `masque::admission` tracing target records a status, stream and connection identifiers, and a process-local subject reference. A fixed output budget bounds audit logging during spikes and reports the suppressed count on the next emitted event.
+
 ## Standards and interoperability
 
 The implementation uses the default `/.well-known/masque/udp/{target_host}/{target_port}/` URI template with HTTP/3 Extended CONNECT. Current scope is UDP tunnelling over HTTP/3. CONNECT-IP, other HTTP versions, custom URI templates, and draft extensions are outside this initial implementation.
@@ -115,7 +129,7 @@ The implementation uses the default `/.well-known/masque/udp/{target_host}/{targ
 - The [2020 MASQUE Protocol draft](https://www.ietf.org/archive/id/draft-schinazi-masque-protocol-02.html) is historical. The [MASQUE Architecture draft](https://datatracker.ietf.org/doc/draft-schinazi-masque-proxy/) is its successor. The [working group](https://datatracker.ietf.org/wg/masque/documents/) also tracks bound UDP, Ethernet, and QUIC-aware proxying.
 - UDP echo interoperability with [masque-go v0.6.0](https://github.com/quic-go/masque-go/releases/tag/v0.6.0) was checked in both directions over HTTP/3 DATAGRAMs.
 
-The weekly GitHub Actions workflow compares the IETF working group documents, published RFC updates, verified errata, and the latest masque-go release against [standards.json](standards.json). Run `python tools/check_standards.py` locally to see the diff. After reviewing upstream changes, run `python tools/check_standards.py --write` to record the reviewed baseline.
+The weekly GitHub Actions workflow compares the IETF working group documents, published RFC updates, verified errata, and the latest masque-go release against [standards.json](standards.json). Run `python tools/check_standards.py` locally to see the diff. After reviewing upstream changes, run `python tools/check_standards.py --write` to record the reviewed baseline. A separate workflow checks `Cargo.lock` against RustSec weekly and on dependency changes.
 
 ## Testing and performance
 

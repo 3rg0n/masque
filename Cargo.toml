@@ -1,11 +1,17 @@
 [package]
-name = "masque"
+name = "masque-connect-udp"
 version = "0.1.0"
 edition = "2024"
 description = "HTTP/3 MASQUE CONNECT-UDP client and proxy"
 license = "MIT"
 repository = "https://github.com/3rg0n/masque"
 readme = "README.md"
+keywords = ["masque", "connect-udp", "http3", "quic", "proxy"]
+categories = ["network-programming", "command-line-utilities"]
+include = ["/src/", "/examples/", "/tests/", "/tools/", "/standards.json", "/README.md", "/CONTRIBUTING.md", "/SECURITY.md", "/LICENSE"]
+
+[lib]
+name = "masque"
 
 [features]
 default = ["cli"]
@@ -30,6 +36,7 @@ h3-quinn = "0.0.10"
 http = "1"
 percent-encoding = "2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 socket2 = "0.6"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

@@ -1,5 +1,6 @@
 //! MASQUE CONNECT-UDP over HTTP/3, using RFC 9298 and RFC 9297.
 
+mod admission;
 pub mod authorization;
 pub mod client;
 mod datagram;

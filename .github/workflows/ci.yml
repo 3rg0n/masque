@@ -23,3 +23,5 @@ jobs:
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
       - run: cargo +stable check --locked --no-default-features --lib
+      - if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s tools
