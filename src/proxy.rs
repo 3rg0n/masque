@@ -209,6 +209,11 @@ impl Proxy {
         self.state.counters.snapshot()
     }
 
+    /// Number of active HTTP/3 connections, excluding incomplete handshakes.
+    pub fn active_connections(&self) -> usize {
+        self.state.active_transports.lock().unwrap().len()
+    }
+
     /// Quinn transport snapshots for the currently handled HTTP/3 connections.
     pub fn transport_stats(&self) -> Vec<quinn::ConnectionStats> {
         self.state
@@ -301,8 +306,11 @@ struct ConnectionContext {
 
 impl ConnectionContext {
     fn audit(&self, stream: u64, status: StatusCode, reason: Option<&'static str>) {
+        #[cfg(feature = "otlp")]
+        tracing::Span::current().record("http.response.status_code", i64::from(status.as_u16()));
         if let Some(suppressed) = self.state.audit_budget.record(std::time::Instant::now()) {
-            tracing::info!(target: "masque::admission", connection = self.audit_id, stream,
+            tracing::info!(name: "masque.admission", target: "masque::admission", connection = self.audit_id, stream,
+                event.name = "masque.admission",
                 subject = self.state.audit_subjects.hash_one(self.principal),
                 status = status.as_u16(), reason = reason.unwrap_or("response"), suppressed,
                 "CONNECT-UDP admission");
@@ -414,6 +422,7 @@ async fn serve_connection(
 
 type RequestStream = h3::server::RequestStream<h3_guard::Bidi, Bytes>;
 
+#[cfg_attr(feature = "otlp", tracing::instrument(name = "masque.connect_udp", target = "masque::tunnel", skip_all, fields(http.response.status_code = tracing::field::Empty, otel.kind = "server")))]
 async fn handle_request(
     request: RequestResolver<h3_guard::Connection, Bytes>,
     context: &ConnectionContext,

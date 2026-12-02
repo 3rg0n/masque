@@ -2,7 +2,7 @@
 
 An embeddable Rust client and standalone proxy for [RFC 9298 CONNECT-UDP](https://www.rfc-editor.org/info/rfc9298/) over HTTP/3. Open multiple UDP tunnels over one QUIC connection using QUIC DATAGRAM frames or [RFC 9297 DATAGRAM capsules](https://www.rfc-editor.org/rfc/rfc9297.html).
 
-[Run the proxy](#run-the-proxy) · [Embed the client](#use-the-rust-client) · [Authorize tunnels](#embed-the-proxy-with-per-tunnel-authorization) · [Tune datagrams](#tune-datagrams) · [Test performance](#testing-and-performance)
+[Run the proxy](#run-the-proxy) · [Embed the client](#use-the-rust-client) · [Authorize tunnels](#embed-the-proxy-with-per-tunnel-authorization) · [Tune datagrams](#tune-datagrams) · [OpenTelemetry](#export-opentelemetry) · [Test performance](#testing-and-performance)
 
 - Run the proxy as a service with destination allowlists and optional mTLS.
 - Embed the client or proxy and apply custom authorization per tunnel, including revocable grants.
@@ -131,6 +131,23 @@ The `masque::admission` tracing target records a status, stream and connection i
 Pacing counts HTTP Datagram bytes. A datagram larger than the configured burst can proceed once the budget is full and is charged in full. QUIC DATAGRAM receive queues can drop packets under overload. The proxy drops replies above the current datagram size limit, and ICMP Packet Too Big generation is outside the current scope.
 
 Use `packet_stats()` for queue, route, datagram, and backend counters and `transport_stats()` for Quinn connection snapshots.
+
+## Export OpenTelemetry
+
+The standalone proxy can export telemetry to an OpenTelemetry Collector using OTLP/HTTP with protobuf. Enable export with `--otlp`. The console continues to use `RUST_LOG`.
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 OTEL_SERVICE_NAME=masque-proxy \
+  masque --otlp --listen 127.0.0.1:4433 --cert cert.pem --key key.pem --allow 127.0.0.1:9000
+```
+
+In PowerShell, set `$env:OTEL_EXPORTER_OTLP_ENDPOINT` and `$env:OTEL_SERVICE_NAME` before running `masque --otlp`. Set `OTEL_EXPORTER_OTLP_HEADERS` when your collector requires authentication. Enable TLS with an `https://` collector URL.
+
+For local development, [otelstore](https://github.com/3rg0n/otelstore) accepts OTLP/HTTP on port 4318 and exposes a query API on port 4319. After opening a tunnel, query `http://127.0.0.1:4319/v1/logs?event_name=masque.admission` or `http://127.0.0.1:4319/v1/metrics?name=masque.proxy.packets`.
+
+The proxy exports CONNECT-UDP lifetime spans, structured admission events, and three metrics. `masque.proxy.packets` counts traffic by forwarding stage, `masque.proxy.packet.drops` counts local drops by reason, and `masque.proxy.connections.active` reports the active HTTP/3 connection count. `OTEL_METRIC_EXPORT_INTERVAL` configures the metric export interval in milliseconds. The signal attributes omit packet payloads, raw credentials, and peer and destination addresses. Admission records retain their process-local subject reference.
+
+The default binary includes the `otlp` feature. To build a CLI without OpenTelemetry dependencies, use `cargo build --no-default-features --features cli`. For library-only builds, use `default-features = false`.
 
 ## Standards and interoperability
 

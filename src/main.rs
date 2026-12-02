@@ -14,10 +14,18 @@ use masque::{
     server_config, server_config_with_client_ca, set_udp_receive_buffer,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+
+#[cfg(feature = "otlp")]
+mod telemetry;
 
 #[derive(Parser)]
 #[command(about = "MASQUE CONNECT-UDP proxy over HTTP/3")]
 struct Args {
+    /// Export traces, metrics, and admission logs using OTLP/HTTP.
+    #[cfg(feature = "otlp")]
+    #[arg(long)]
+    otlp: bool,
     /// Local UDP socket for QUIC.
     #[arg(long, default_value = "127.0.0.1:4433")]
     listen: SocketAddr,
@@ -75,15 +83,37 @@ struct Args {
     datagram_burst_bytes: Option<usize>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_ansi(std::io::stdout().is_terminal())
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+fn main() -> Result<()> {
     let args = Args::parse();
+    #[cfg(feature = "otlp")]
+    let telemetry = args.otlp.then(telemetry::Telemetry::new).transpose()?;
+    let console = tracing_subscriber::fmt::layer()
+        .with_ansi(std::io::stdout().is_terminal())
+        .with_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        );
+    let subscriber = tracing_subscriber::registry().with(console);
+    #[cfg(feature = "otlp")]
+    let subscriber = subscriber
+        .with(telemetry.as_ref().map(telemetry::Telemetry::trace_layer))
+        .with(telemetry.as_ref().map(telemetry::Telemetry::log_layer));
+    subscriber.try_init()?;
+    let result = tokio::runtime::Runtime::new()?.block_on(run(
+        args,
+        #[cfg(feature = "otlp")]
+        telemetry.as_ref(),
+    ));
+    #[cfg(feature = "otlp")]
+    if let Some(telemetry) = telemetry {
+        telemetry.shutdown();
+    }
+    result
+}
+
+async fn run(
+    args: Args,
+    #[cfg(feature = "otlp")] telemetry: Option<&telemetry::Telemetry>,
+) -> Result<()> {
     ensure!(
         args.listen.ip().is_loopback() || args.client_ca.is_some() || args.allow_unauthenticated,
         "a non-loopback listener requires --client-ca or --allow-unauthenticated"
@@ -153,6 +183,14 @@ async fn main() -> Result<()> {
     if let (Some(rate), Some(burst)) = (args.datagram_bytes_per_second, args.datagram_burst_bytes) {
         proxy = proxy.with_datagram_pacer(DatagramPacer::new(rate, burst)?);
     }
+    #[cfg(feature = "otlp")]
+    let proxy = {
+        let proxy = Arc::new(proxy);
+        if let Some(telemetry) = telemetry {
+            telemetry.observe(proxy.clone());
+        }
+        proxy
+    };
     tracing::info!(listen = %endpoint.local_addr()?, "CONNECT-UDP service listening");
     tokio::select! {
         result = proxy.serve(&endpoint) => result?,

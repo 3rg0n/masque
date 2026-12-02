@@ -14,8 +14,9 @@ include = ["/src/", "/examples/", "/tests/", "/tools/*.py", "/standards.json", "
 name = "masque"
 
 [features]
-default = ["cli"]
+default = ["cli", "otlp"]
 cli = ["dep:clap", "dep:tracing-subscriber", "tokio/signal"]
+otlp = ["cli", "dep:opentelemetry", "dep:opentelemetry-appender-tracing", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:reqwest", "dep:tracing-opentelemetry"]
 
 [[bin]]
 name = "masque"
@@ -34,13 +35,19 @@ clap = { version = "4", features = ["derive"], optional = true }
 h3 = { version = "0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 h3-quinn = "0.0.10"
 http = "1"
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics"], optional = true }
+opentelemetry-appender-tracing = { version = "0.33", optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "logs", "internal-logs"], optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs"], optional = true }
 percent-encoding = "2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"], optional = true }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 socket2 = "0.6"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
+tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
 [dev-dependencies]
