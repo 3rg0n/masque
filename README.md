@@ -1,39 +1,32 @@
 # MASQUE in Rust
 
-Rust client library and standalone proxy service for [RFC 9298 CONNECT-UDP](https://www.rfc-editor.org/info/rfc9298/) over HTTP/3. One QUIC connection can carry multiple UDP tunnels. Each tunnel uses QUIC DATAGRAM frames when negotiated, with [RFC 9297 DATAGRAM capsules](https://www.rfc-editor.org/rfc/rfc9297.html) available when QUIC DATAGRAM is unavailable or disabled.
+An embeddable Rust client and standalone proxy for [RFC 9298 CONNECT-UDP](https://www.rfc-editor.org/info/rfc9298/) over HTTP/3. Open multiple UDP tunnels over one QUIC connection using QUIC DATAGRAM frames or [RFC 9297 DATAGRAM capsules](https://www.rfc-editor.org/rfc/rfc9297.html).
 
-[Run the proxy](#run-the-proxy) · [Embed the client](#use-the-rust-client) · [Authorize tunnels](#embed-the-proxy-with-per-tunnel-authorization) · [Test performance](#testing-and-performance) · [MIT license](LICENSE)
+[Run the proxy](#run-the-proxy) · [Embed the client](#use-the-rust-client) · [Authorize tunnels](#embed-the-proxy-with-per-tunnel-authorization) · [Tune datagrams](#tune-datagrams) · [Test performance](#testing-and-performance)
 
 - Run the proxy as a service with destination allowlists and optional mTLS.
 - Embed the client or proxy and apply custom authorization per tunnel, including revocable grants.
 - Set receive and send queue limits, apply shared pacing, and inspect packet and transport counters.
 
-The Cargo package is `masque-connect-udp`. It provides the Rust library `masque` and the `masque` binary. Stable Rust is required. To build from a checkout, run `cargo build --locked --release`.
+The Cargo package is `masque-connect-udp`. Use `masque` as the Rust import and CLI command. Build with stable Rust.
 
 ## Run the proxy
 
+From a source checkout, run the proxy with a PEM certificate and private key. This example listens on UDP port 4433 on loopback and allows one destination.
+
 ```sh
-cargo install masque-connect-udp --locked
-masque --listen 127.0.0.1:4433 --cert cert.pem --key key.pem --allow 127.0.0.1:9000
+cargo run --locked -- --listen 127.0.0.1:4433 --cert cert.pem --key key.pem --allow 127.0.0.1:9000
 ```
 
-From a source checkout, use `cargo run --locked --` in place of `masque`.
+Once the package is on crates.io, use `cargo install masque-connect-udp --locked` and replace `cargo run --locked --` with `masque`.
 
-The service listens on UDP. Pass a PEM certificate chain and private key. Repeat `--allow` to permit more destination IP and port pairs. The proxy resolves DNS names and connects to an approved IP and port. The service defaults to loopback. For a non-loopback listener, use `--client-ca clients-ca.pem` to require client certificates. `--allow-unauthenticated` explicitly permits access without client certificates for deployments that enforce access separately.
+To generate a certificate for local testing, run this OpenSSL command before starting the proxy. The client example can trust `cert.pem` with `--ca cert.pem` and use `localhost:4433` as its authority.
 
-Set `--capsules-only` to use the reliable stream transport. In QUIC DATAGRAM mode, the proxy drops replies that exceed the current datagram size limit. ICMP Packet Too Big generation is outside the current implementation.
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost -addext basicConstraints=CA:FALSE -keyout key.pem -out cert.pem
+```
 
-For bursty traffic, `--quic-recv-buffer-bytes 1048576` requests a larger receive buffer on the proxy's QUIC socket. The service logs the size the OS actually grants. The client example accepts the same flag. Library users can call `set_udp_receive_buffer` before passing a socket to `quinn::Endpoint::new`.
-
-The default datagram send policy waits for send-queue space without evicting queued packets. Use `--datagram-wait-ms 2` on the service or example to bound that wait, or set the policy with `with_datagram_send_policy` in the library. A wait timeout drops the proxy reply or returns an I/O timeout to the client caller. Use `DatagramSendPolicy::Immediate` to opt in to Quinn's immediate enqueue and eviction policy.
-
-Use `--datagram-bytes-per-second 64500000 --datagram-burst-bytes 33024` to apply one reply budget across all connections served by the proxy. Library callers can pass a `DatagramPacer` to `Proxy::with_datagram_pacer` or `Client::with_datagram_pacer`. Clone the same pacer across clients sharing a Quinn endpoint. The budget counts HTTP Datagram bytes and uses Tokio timers. The burst allowance bounds accumulated credit. A datagram larger than that allowance can proceed once the budget is full and is charged in full.
-
-Use `--datagram-receive-queue` or `with_datagram_receive_queue` to set the number of inbound packets buffered per tunnel. The default is 32. Use `--quic-datagram-buffer-bytes` for the proxy's per-connection Quinn DATAGRAM send and receive limits. Library users can set `datagram_send_buffer_size` and `datagram_receive_buffer_size` on `quinn::TransportConfig`. This is separate from the OS socket receive buffer.
-
-`packet_stats()` on the client and proxy reports queue, route, datagram, and backend counters. `transport_stats()` gives Quinn snapshots for the client connection or the proxy's active connections. Saturated receive queues can still drop unreliable datagrams. Capsules use stream flow control on the QUIC hop. The backend hop still uses UDP.
-
-Set `--early-datagrams 64` to briefly retain up to 64 packets per QUIC connection when datagrams arrive ahead of a CONNECT request or while its authorization is pending. An early packet can reach only its original tunnel after the proxy admits it. The default is zero. The library exposes the packet limit and retention window through `ProxyLimits`.
+Repeat `--allow` to permit more destination IP and port pairs. The proxy checks resolved addresses against that allowlist. For a non-loopback listener, use `--client-ca clients-ca.pem` to require client certificates. Deployments that enforce access at a trusted perimeter can explicitly opt in with `--allow-unauthenticated`.
 
 ## Use the Rust client
 
@@ -42,6 +35,9 @@ For library-only builds, set `default-features = false` in the Cargo dependency 
 ```toml
 [dependencies]
 masque = { package = "masque-connect-udp", version = "0.1", default-features = false }
+anyhow = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 ```
 
 Build a Quinn endpoint with a trust store for the proxy certificate. The authority supplies the TLS server name and HTTP authority, and the socket address selects the QUIC peer.
@@ -72,10 +68,10 @@ Each call to `open_tunnel` creates a separate tunnel on the same connection. Use
 
 Use `Client::open_tunnel_with_headers` to send per-tunnel credentials such as `Proxy-Authorization`. On a rejection, downcast the error to `TunnelRejected` to inspect its HTTP status and headers. `client_config_with_identity` configures a client certificate and key for mTLS.
 
-With a UDP echo service running at the allowed destination, you can also run the client example. Use the trusted CA PEM for `--ca`, or the certificate itself for a self-signed test certificate. The certificate must cover the name in `--authority`.
+With a UDP echo service at the allowed destination, run the client example from a source checkout. Pass the trusted CA PEM or the self-signed test certificate with `--ca`. The certificate must cover the name in `--authority`. The [smoke test](#testing-and-performance) starts its own echo service on Linux.
 
 ```sh
-cargo run --locked --example echo_client -- --proxy 127.0.0.1:4433 --authority localhost:4433 --ca ca.pem --target-host 127.0.0.1 --target-port 9000
+cargo run --locked --example echo_client -- --proxy 127.0.0.1:4433 --authority localhost:4433 --ca cert.pem --target-host 127.0.0.1 --target-port 9000
 ```
 
 Add `--client-cert client.pem --client-key client.key` when the proxy requires mTLS.
@@ -120,6 +116,22 @@ The default quotas are 16 connections per source IP, 128 tunnels per principal, 
 
 The `masque::admission` tracing target records a status, stream and connection identifiers, and a process-local subject reference. A fixed output budget bounds audit logging during spikes and reports the suppressed count on the next emitted event.
 
+## Tune datagrams
+
+| Setting | Behavior |
+| --- | --- |
+| `--quic-recv-buffer-bytes 524288` | Requests a 512 KiB OS receive buffer on the QUIC socket. The service reports the size granted by the OS. Call `set_udp_receive_buffer` before constructing a Quinn endpoint in library code. |
+| `--quic-datagram-buffer-bytes` | Sets the per-connection Quinn send and receive DATAGRAM buffers. Embedders can configure these separately with `quinn::TransportConfig`. |
+| `--datagram-receive-queue` | Sets the inbound queue per tunnel. The default is 32 packets. Use `with_datagram_receive_queue` in library code. |
+| `--datagram-wait-ms` | Bounds the wait for Quinn send-queue space. The default waits for room without eviction. On timeout, the proxy drops the reply or the client returns an I/O timeout. `DatagramSendPolicy::Immediate` opts into eviction. |
+| `--datagram-bytes-per-second` and `--datagram-burst-bytes` | Apply a shared outbound budget across the proxy's connections. In library code, clone the same `DatagramPacer` across clients sharing a Quinn endpoint. |
+| `--early-datagrams` | Sets how many early datagrams to retain per connection. The default is zero. A buffered packet can reach its original tunnel after admission. `ProxyLimits` also exposes the retention window. |
+| `--capsules-only` | Uses stream flow control on the QUIC hop. The proxy-to-destination hop uses UDP. |
+
+Pacing counts HTTP Datagram bytes. A datagram larger than the configured burst can proceed once the budget is full and is charged in full. QUIC DATAGRAM receive queues can drop packets under overload. The proxy drops replies above the current datagram size limit, and ICMP Packet Too Big generation is outside the current scope.
+
+Use `packet_stats()` for queue, route, datagram, and backend counters and `transport_stats()` for Quinn connection snapshots.
+
 ## Standards and interoperability
 
 The implementation uses the default `/.well-known/masque/udp/{target_host}/{target_port}/` URI template with HTTP/3 Extended CONNECT. Current scope is UDP tunnelling over HTTP/3. CONNECT-IP, other HTTP versions, custom URI templates, and draft extensions are outside this initial implementation.
@@ -149,15 +161,9 @@ The ignored load test runs on Windows and Linux. On Linux, the separate-process 
 ```sh
 cargo build --locked --release --bins --examples
 python3 tools/smoke_test.py target/release/masque target/release/examples/echo_client
-cargo test --locked --release --test connect_udp udp_round_trip_load -- --ignored --nocapture
 ```
 
 The test uses 16 QUIC connections and 128 simultaneous tunnels. It compares immediate send, a 2 ms send wait, and capsule mode. It reports Linux UDP buffer errors when available and separately counts echoes recovered during the final drain.
-
-```sh
-MASQUE_LOAD_TOTAL_PACKETS=1000 cargo test --locked --release --test connect_udp udp_round_trip_load -- --ignored --nocapture
-MASQUE_LOAD_TOTAL_PACKETS=1000000 MASQUE_LOAD_QUIC_RCVBUF=1048576 cargo test --locked --release --test connect_udp udp_round_trip_load -- --ignored --nocapture
-```
 
 Omit `MASQUE_LOAD_QUIC_RCVBUF` to use the OS defaults. `MASQUE_LOAD_RATE` and `MASQUE_LOAD_PROXY_RATE` set the client and proxy pacing targets in benchmark packets per second. `MASQUE_LOAD_BURST_BYTES` sets their burst allowance. `MASQUE_LOAD_WINDOW` sets the number of packets sent per tunnel before waiting for echoes. It defaults to 8. `MASQUE_LOAD_MODE=backpressure` selects the default library send policy for a single run.
 
